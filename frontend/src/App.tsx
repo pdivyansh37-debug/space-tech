@@ -1,11 +1,54 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { CorridorChart } from './components/CorridorChart'
 import { OrbitGlobe } from './components/OrbitGlobe'
-import type { BlackoutSimResponse, PredictDriftResponse, SatelliteInfo } from './types'
+import type { BlackoutSimResponse, EvaluationSummary, PredictDriftResponse, SatelliteInfo } from './types'
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
 const HORIZON_PRESETS = [6, 12, 24, 48, 72]
 const BLACKOUT_DURATIONS = [15, 60, 180, 360]
+
+interface DemoSnapshot {
+  satellites: SatelliteInfo[]
+  evaluation_summary: EvaluationSummary
+  predictions: Record<string, PredictDriftResponse>
+  blackouts: Record<string, BlackoutSimResponse>
+}
+
+function interpolatePrediction(base: PredictDriftResponse, horizonHours: number): PredictDriftResponse {
+  const curve = base.corridor_curve
+  if (!curve.length) return base
+  const sorted = [...curve].sort((a, b) => a.horizon_hours - b.horizon_hours)
+  let lo = sorted[0]
+  let hi = sorted[sorted.length - 1]
+  for (let i = 0; i < sorted.length - 1; i++) {
+    if (horizonHours >= sorted[i].horizon_hours && horizonHours <= sorted[i + 1].horizon_hours) {
+      lo = sorted[i]
+      hi = sorted[i + 1]
+      break
+    }
+  }
+  const span = Math.max(hi.horizon_hours - lo.horizon_hours, 1e-6)
+  const t = Math.max(0, Math.min(1, (horizonHours - lo.horizon_hours) / span))
+  const lerp = (a: number, b: number) => Number((a + (b - a) * t).toFixed(2))
+  const baseCorr = lerp(lo.baseline_corridor_m, hi.baseline_corridor_m)
+  const mlCorr = lerp(lo.ml_corridor_m, hi.ml_corridor_m)
+
+  return {
+    ...base,
+    horizon_hours: horizonHours,
+    prediction: {
+      ...base.prediction,
+      predicted_radial_m: lerp(lo.predicted_radial_m, hi.predicted_radial_m),
+      predicted_in_track_m: lerp(lo.predicted_in_track_m, hi.predicted_in_track_m),
+      predicted_cross_track_m: lerp(lo.predicted_cross_track_m, hi.predicted_cross_track_m),
+      predicted_magnitude_m: lerp(lo.predicted_magnitude_m, hi.predicted_magnitude_m),
+      lstm_magnitude_m: lerp(lo.lstm_magnitude_m, hi.lstm_magnitude_m),
+      baseline_corridor_m: baseCorr,
+      ml_corridor_m: mlCorr,
+      corridor_shrinkage_pct: Number((((baseCorr - mlCorr) / Math.max(baseCorr, 1)) * 100).toFixed(2)),
+    },
+  }
+}
 
 export default function App() {
   const [satellites, setSatellites] = useState<SatelliteInfo[]>([])
@@ -16,7 +59,18 @@ export default function App() {
 
   const [driftData, setDriftData] = useState<PredictDriftResponse | null>(null)
   const [blackoutData, setBlackoutData] = useState<BlackoutSimResponse | null>(null)
+  const [staticMode, setStaticMode] = useState<boolean>(false)
   const [error, setError] = useState<string | null>(null)
+  const snapshotRef = useRef<DemoSnapshot | null>(null)
+
+  const loadSnapshot = async (): Promise<DemoSnapshot> => {
+    if (snapshotRef.current) return snapshotRef.current
+    const resp = await fetch(`${import.meta.env.BASE_URL}demo-snapshot.json`)
+    if (!resp.ok) throw new Error('Failed to load offline demo snapshot')
+    const snap: DemoSnapshot = await resp.json()
+    snapshotRef.current = snap
+    return snap
+  }
 
   useEffect(() => {
     fetch(`${API_BASE}/satellites`)
@@ -28,13 +82,29 @@ export default function App() {
         const list: SatelliteInfo[] = data.satellites || []
         setSatellites(list)
         if (list.length) setSelectedNorad(list[0].norad_id)
+        setStaticMode(false)
         setError(null)
       })
-      .catch((err: Error) => setError(`Unable to reach DriftShield API (${API_BASE}): ${err.message}`))
+      .catch(async () => {
+        try {
+          const snap = await loadSnapshot()
+          setSatellites(snap.satellites)
+          if (snap.satellites.length) setSelectedNorad(snap.satellites[0].norad_id)
+          setStaticMode(true)
+          setError(null)
+        } catch (err) {
+          setError(`Unable to reach DriftShield API or demo snapshot: ${(err as Error).message}`)
+        }
+      })
   }, [])
 
   useEffect(() => {
     if (!selectedNorad) return
+    if (staticMode && snapshotRef.current) {
+      const base = snapshotRef.current.predictions[String(selectedNorad)]
+      if (base) setDriftData(interpolatePrediction(base, horizonHours))
+      return
+    }
     fetch(`${API_BASE}/predict-drift`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -48,11 +118,23 @@ export default function App() {
         setDriftData(data)
         setError(null)
       })
-      .catch((err: Error) => setError(err.message))
-  }, [selectedNorad, horizonHours])
+      .catch(async () => {
+        const snap = await loadSnapshot()
+        const base = snap.predictions[String(selectedNorad)]
+        if (base) {
+          setStaticMode(true)
+          setDriftData(interpolatePrediction(base, horizonHours))
+        }
+      })
+  }, [selectedNorad, horizonHours, staticMode])
 
   useEffect(() => {
     if (!blackoutActive || !selectedNorad) return
+    if (staticMode && snapshotRef.current) {
+      const key = `${selectedNorad}_${blackoutMinutes}`
+      if (snapshotRef.current.blackouts[key]) setBlackoutData(snapshotRef.current.blackouts[key])
+      return
+    }
     fetch(`${API_BASE}/blackout-sim`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -63,8 +145,15 @@ export default function App() {
         return r.json()
       })
       .then((data: BlackoutSimResponse) => setBlackoutData(data))
-      .catch((err: Error) => setError(err.message))
-  }, [blackoutActive, blackoutMinutes, selectedNorad])
+      .catch(async () => {
+        const snap = await loadSnapshot()
+        const key = `${selectedNorad}_${blackoutMinutes}`
+        if (snap.blackouts[key]) {
+          setStaticMode(true)
+          setBlackoutData(snap.blackouts[key])
+        }
+      })
+  }, [blackoutActive, blackoutMinutes, selectedNorad, staticMode])
 
   const satInfo = driftData?.satellite || satellites.find((s) => s.norad_id === Number(selectedNorad))
   const pred = driftData?.prediction
@@ -85,7 +174,11 @@ export default function App() {
           </div>
         </div>
         <div className={`status-pill ${blackoutActive ? 'warn' : ''}`}>
-          {blackoutActive ? `GNSS BLACKOUT SIM ACTIVE (${blackoutMinutes}m)` : 'NOMINAL TRACKING + ML CORRECTION'}
+          {blackoutActive
+            ? `GNSS BLACKOUT SIM ACTIVE (${blackoutMinutes}m)`
+            : staticMode
+            ? 'STATIC DEMO SNAPSHOT (GITHUB PAGES)'
+            : 'LIVE FASTAPI + ML CORRECTION'}
         </div>
       </header>
 
