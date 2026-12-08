@@ -4,8 +4,35 @@ import { OrbitGlobe } from './components/OrbitGlobe'
 import type { BlackoutSimResponse, EvaluationSummary, PredictDriftResponse, SatelliteInfo } from './types'
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
+const PREFER_STATIC =
+  typeof window !== 'undefined' &&
+  window.location.protocol === 'https:' &&
+  !import.meta.env.VITE_API_BASE
 const HORIZON_PRESETS = [6, 12, 24, 48, 72]
 const BLACKOUT_DURATIONS = [15, 60, 180, 360]
+
+class GlobeErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props)
+    this.state = { hasError: false }
+  }
+  static getDerivedStateFromError() {
+    return { hasError: true }
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="chart-wrap" style={{ padding: 20, textAlign: 'center', color: '#94a3b8' }}>
+          3D CesiumJS Globe unavailable in this browser WebGL context — analytical corridor &amp; RMSE metrics remain active below.
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
 
 interface DemoSnapshot {
   satellites: SatelliteInfo[]
@@ -73,6 +100,23 @@ export default function App() {
   }
 
   useEffect(() => {
+    const fallbackToSnapshot = async () => {
+      try {
+        const snap = await loadSnapshot()
+        setSatellites(snap.satellites)
+        if (snap.satellites.length) setSelectedNorad(snap.satellites[0].norad_id)
+        setStaticMode(true)
+        setError(null)
+      } catch (err) {
+        setError(`Unable to reach DriftShield API or demo snapshot: ${(err as Error).message}`)
+      }
+    }
+
+    if (PREFER_STATIC) {
+      void fallbackToSnapshot()
+      return
+    }
+
     fetch(`${API_BASE}/satellites`)
       .then((r) => {
         if (!r.ok) throw new Error(`API ${r.status}`)
@@ -85,17 +129,7 @@ export default function App() {
         setStaticMode(false)
         setError(null)
       })
-      .catch(async () => {
-        try {
-          const snap = await loadSnapshot()
-          setSatellites(snap.satellites)
-          if (snap.satellites.length) setSelectedNorad(snap.satellites[0].norad_id)
-          setStaticMode(true)
-          setError(null)
-        } catch (err) {
-          setError(`Unable to reach DriftShield API or demo snapshot: ${(err as Error).message}`)
-        }
-      })
+      .catch(() => void fallbackToSnapshot())
   }, [])
 
   useEffect(() => {
@@ -322,13 +356,15 @@ export default function App() {
             <div className="panel-title">CesiumJS 3D Orbit &amp; Uncertainty Corridor</div>
             <span className="brand-sub">{satInfo?.name ?? 'Spacecraft'}</span>
           </div>
-          <OrbitGlobe
-            orbitTrack={driftData?.orbit_track || []}
-            satelliteName={satInfo?.name || 'Spacecraft'}
-            baselineCorridorM={activeBaseCorridor}
-            mlCorridorM={activeMlCorridor}
-            blackoutActive={blackoutActive}
-          />
+          <GlobeErrorBoundary>
+            <OrbitGlobe
+              orbitTrack={driftData?.orbit_track || []}
+              satelliteName={satInfo?.name || 'Spacecraft'}
+              baselineCorridorM={activeBaseCorridor}
+              mlCorridorM={activeMlCorridor}
+              blackoutActive={blackoutActive}
+            />
+          </GlobeErrorBoundary>
           <CorridorChart
             curve={driftData?.corridor_curve}
             selectedHorizon={horizonHours}

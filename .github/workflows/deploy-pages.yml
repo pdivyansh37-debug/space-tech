@@ -36,7 +36,12 @@ jobs:
         working-directory: frontend
         env:
           VITE_BASE_PATH: /space-tech/
-        run: npm run build
+        run: |
+          npm run build
+          if [ -d dist/space-tech/cesium ]; then
+            mv dist/space-tech/cesium dist/cesium
+            rmdir dist/space-tech || true
+          fi
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
