@@ -420,6 +420,30 @@ export default function App() {
             </table>
           )}
 
+          {models && (
+            <div className="ric-bars" style={{ marginTop: 6 }}>
+              {[
+                { label: 'Radial (R)', base: models.raw_sgp4.radial_rmse_m, ml: models.xgboost.radial_rmse_m },
+                { label: 'In-Track (I)', base: models.raw_sgp4.in_track_rmse_m, ml: models.xgboost.in_track_rmse_m },
+                { label: 'Cross-Track', base: models.raw_sgp4.cross_track_rmse_m, ml: models.xgboost.cross_track_rmse_m },
+              ].map((item) => {
+                const maxVal = Math.max(models.raw_sgp4.in_track_rmse_m, 1)
+                return (
+                  <div className="ric-bar-row" key={item.label}>
+                    <span>{item.label}</span>
+                    <div className="bar-track">
+                      <div className="bar-fill-base" style={{ width: `${Math.max(4, (item.base / maxVal) * 100)}%` }} />
+                      <div className="bar-fill-ml" style={{ width: `${Math.max(3, (item.ml / maxVal) * 100)}%` }} />
+                    </div>
+                    <span>
+                      <span className="amber">{item.base}</span> / <span className="emerald">{item.ml}m</span>
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
           <div className="panel-header" style={{ marginTop: 8 }}>
             <div className="panel-title">RIC RMSE by Forecast Horizon</div>
           </div>

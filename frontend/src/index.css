@@ -401,3 +401,8 @@ th {
   border-radius: 8px;
   font-size: 0.86rem;
 }
+
+/* Hide verbose Cesium credit banner so bottom telemetry stays clean */
+.cesium-widget-credits {
+  display: none !important;
+}
