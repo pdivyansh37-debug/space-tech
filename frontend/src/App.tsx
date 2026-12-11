@@ -366,6 +366,10 @@ export default function App() {
               baselineCorridorM={activeBaseCorridor}
               mlCorridorM={activeMlCorridor}
               blackoutActive={blackoutActive}
+              predictedRadialM={pred?.predicted_radial_m ?? 0}
+              predictedInTrackM={pred?.predicted_in_track_m ?? 0}
+              predictedCrossTrackM={pred?.predicted_cross_track_m ?? 0}
+              horizonHours={horizonHours}
             />
           </GlobeErrorBoundary>
           <CorridorChart

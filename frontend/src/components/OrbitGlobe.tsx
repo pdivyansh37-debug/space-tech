@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react'
-import { Cartesian3, Color, UrlTemplateImageryProvider, Viewer as CesiumViewer } from 'cesium'
+import { Cartesian3, Color, PolylineDashMaterialProperty, UrlTemplateImageryProvider, Viewer as CesiumViewer } from 'cesium'
 import {
   CesiumComponentRef,
   EllipsoidGraphics,
@@ -17,6 +17,10 @@ interface OrbitGlobeProps {
   baselineCorridorM: number
   mlCorridorM: number
   blackoutActive: boolean
+  predictedRadialM?: number
+  predictedInTrackM?: number
+  predictedCrossTrackM?: number
+  horizonHours?: number
 }
 
 const DARK_EARTH_IMAGERY = new UrlTemplateImageryProvider({
@@ -30,6 +34,10 @@ export const OrbitGlobe: React.FC<OrbitGlobeProps> = ({
   baselineCorridorM,
   mlCorridorM,
   blackoutActive,
+  predictedRadialM = 0,
+  predictedInTrackM = 0,
+  predictedCrossTrackM = 0,
+  horizonHours = 24,
 }) => {
   const viewerRef = useRef<CesiumComponentRef<CesiumViewer>>(null)
   const [zoomed, setZoomed] = useState(false)
@@ -43,7 +51,43 @@ export const OrbitGlobe: React.FC<OrbitGlobeProps> = ({
     return Cartesian3.fromDegreesArrayHeights(flat)
   }, [orbitTrack])
 
-  // Leading 25% of orbit track for 3D corridor envelope visualization
+  // Diverging Raw SGP4 trajectory: progressively offset along-track, cross-track, and radial
+  // (visually scaled so meter-level orbital drift divergence is clearly inspectable in 3D)
+  const divergedPositions = useMemo(() => {
+    if (orbitTrack.length < 2) return []
+    const visualDriftScale = 160
+    const degPerMeter = 1 / 111320
+    const flat: number[] = []
+    const n = orbitTrack.length - 1
+    for (let i = 0; i < orbitTrack.length; i++) {
+      const pt = orbitTrack[i]
+      const frac = i / Math.max(n, 1)
+      // Quadratic growth along forecast arc
+      const growth = frac * frac
+      const nextPt = orbitTrack[Math.min(i + 1, n)]
+      const prevPt = orbitTrack[Math.max(i - 1, 0)]
+      const dLon = nextPt.lon_deg - prevPt.lon_deg
+      const dLat = nextPt.lat_deg - prevPt.lat_deg
+      const norm = Math.hypot(dLon, dLat) || 1
+      const uLon = dLon / norm
+      const uLat = dLat / norm
+      // Cross-track normal in lat/lon plane
+      const cLon = -uLat
+      const cLat = uLon
+
+      const inTrackOffsetDeg = (predictedInTrackM * visualDriftScale * growth) * degPerMeter
+      const crossTrackOffsetDeg = (predictedCrossTrackM * visualDriftScale * growth) * degPerMeter
+      const radialOffsetM = predictedRadialM * visualDriftScale * growth
+
+      const lon = pt.lon_deg + uLon * inTrackOffsetDeg + cLon * crossTrackOffsetDeg
+      const lat = Math.max(-89.5, Math.min(89.5, pt.lat_deg + uLat * inTrackOffsetDeg + cLat * crossTrackOffsetDeg))
+      const altM = pt.alt_km * 1000 + radialOffsetM
+      flat.push(lon, lat, altM)
+    }
+    return Cartesian3.fromDegreesArrayHeights(flat)
+  }, [orbitTrack, predictedRadialM, predictedInTrackM, predictedCrossTrackM])
+
+  // Leading 28% of orbit track for 3D corridor envelope visualization
   const corridorSegment = useMemo(() => {
     if (orbitTrack.length < 4) return []
     const count = Math.max(4, Math.floor(orbitTrack.length * 0.28))
@@ -104,8 +148,9 @@ export const OrbitGlobe: React.FC<OrbitGlobeProps> = ({
       >
         <ImageryLayer imageryProvider={DARK_EARTH_IMAGERY} />
 
+        {/* ML-Corrected Nominal Orbit Track */}
         {positions.length > 1 && (
-          <Entity name={`${satelliteName} SGP4 Orbit`}>
+          <Entity name={`${satelliteName} ML-Corrected Orbit`}>
             <PolylineGraphics
               positions={positions}
               width={2.5}
@@ -114,18 +159,32 @@ export const OrbitGlobe: React.FC<OrbitGlobeProps> = ({
           </Entity>
         )}
 
-        {/* Raw SGP4 / Dead-Reckoning Wide Corridor Halo along forecast arc */}
+        {/* Diverged Raw SGP4 Trajectory (dashed amber) */}
+        {divergedPositions.length > 1 && (
+          <Entity name={`${satelliteName} Uncompensated Raw SGP4 Track`}>
+            <PolylineGraphics
+              positions={divergedPositions}
+              width={2.5}
+              material={
+                new PolylineDashMaterialProperty({
+                  color: Color.fromCssColorString('#f59e0b').withAlpha(0.9),
+                  dashLength: 16,
+                })
+              }
+            />
+          </Entity>
+        )}
+
         {corridorSegment.length > 1 && (
           <Entity name="Raw SGP4 Corridor Arc">
             <PolylineGraphics
               positions={corridorSegment}
               width={18}
-              material={Color.fromCssColorString('#f59e0b').withAlpha(0.28)}
+              material={Color.fromCssColorString('#f59e0b').withAlpha(0.24)}
             />
           </Entity>
         )}
 
-        {/* DriftShield ML-Corrected Tight Corridor along forecast arc */}
         {corridorSegment.length > 1 && (
           <Entity name="DriftShield ML Corridor Arc">
             <PolylineGraphics
@@ -164,6 +223,26 @@ export const OrbitGlobe: React.FC<OrbitGlobeProps> = ({
         </Entity>
       </Viewer>
 
+      <div
+        style={{
+          position: 'absolute',
+          top: 10,
+          left: 10,
+          background: 'rgba(7, 11, 18, 0.86)',
+          border: '1px solid #1e2d45',
+          borderRadius: 6,
+          padding: '4px 9px',
+          fontSize: '0.7rem',
+          fontFamily: 'monospace',
+          color: '#cbd5e1',
+          pointerEvents: 'none',
+          zIndex: 5,
+        }}
+      >
+        {horizonHours}h Divergence: <span style={{ color: '#f59e0b' }}>ΔI={predictedInTrackM.toFixed(1)}m</span> ·{' '}
+        <span style={{ color: '#22d3ee' }}>ΔR={predictedRadialM.toFixed(1)}m</span>
+      </div>
+
       <button
         onClick={handleToggleCamera}
         style={{
@@ -200,7 +279,7 @@ export const OrbitGlobe: React.FC<OrbitGlobeProps> = ({
           zIndex: 5,
         }}
       >
-        3D Corridor ({visualScale}×): <span style={{ color: '#f59e0b' }}>Amber = Raw SGP4 (±{baselineCorridorM.toFixed(0)}m)</span> ·{' '}
+        3D Corridor ({visualScale}×): <span style={{ color: '#f59e0b' }}>Dashed/Amber = Raw SGP4 (±{baselineCorridorM.toFixed(0)}m)</span> ·{' '}
         <span style={{ color: '#10b981' }}>Emerald = ML (±{mlCorridorM.toFixed(0)}m)</span>
       </div>
     </div>
