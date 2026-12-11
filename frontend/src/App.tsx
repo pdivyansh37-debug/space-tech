@@ -379,7 +379,11 @@ export default function App() {
         <div className="panel">
           <div className="panel-header">
             <div className="panel-title">Model Benchmark: Raw SGP4 vs. XGBoost vs. PyTorch LSTM</div>
-            <span className="brand-sub">Strict Chronological Test Split</span>
+            <span className="brand-sub">
+              {driftData?.evaluation_summary?.conformal_calibration
+                ? `Conformal 95% Coverage: ${driftData.evaluation_summary.conformal_calibration.empirical_coverage_95_pct}%`
+                : 'Strict Chronological Test Split'}
+            </span>
           </div>
 
           {models && (

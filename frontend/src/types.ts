@@ -81,6 +81,11 @@ export interface EvaluationSummary {
     pytorch_lstm: ModelMetrics
   }
   conjunction_analysis?: ConjunctionAnalysis
+  conformal_calibration?: {
+    target_coverage_pct: number
+    conformal_delta_m: number
+    empirical_coverage_95_pct: number
+  }
   by_horizon: HorizonBenchmark[]
 }
 

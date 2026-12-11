@@ -120,34 +120,64 @@ def chronological_split(
     )
 
 
-def _to_lstm_sequence(X_scaled: np.ndarray) -> np.ndarray:
-    """
-    Construct a 3-step temporal pseudo-sequence per sample representing
-    [6h-context, 12h-context, 24h-context] orbital state progression for LSTM.
-    """
-    seq = np.repeat(X_scaled[:, None, :], 3, axis=1)
-    # Attenuate historical drift context across earlier steps
-    seq[:, 0, 6:9] *= 0.35
-    seq[:, 1, 6:9] *= 0.68
+def _to_lstm_sequence(X_scaled: np.ndarray, seq_len: int = 6) -> np.ndarray:
+    """Fallback single-point sequence expander for real-time API inference."""
+    seq = np.repeat(X_scaled[:, None, :], seq_len, axis=1)
+    weights = np.linspace(0.35, 1.0, seq_len)
+    for step_idx, w in enumerate(weights):
+        seq[:, step_idx, 8:11] *= w
     return seq.astype(np.float32)
 
 
+def build_chronological_sequences(
+    df_part: pd.DataFrame,
+    scaler: StandardScaler,
+    seq_len: int = 6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Build true chronological multi-epoch sliding windows per (norad_id, horizon_hours)
+    so the PyTorch LSTM observes genuine historical orbital & space-weather trajectories.
+    """
+    df_work = df_part.copy()
+    df_work["epoch_dt"] = pd.to_datetime(df_work["epoch_utc"], format="ISO8601")
+    X_all = scaler.transform(df_work[FEATURE_COLUMNS].to_numpy(dtype=np.float64))
+    y_all = df_work[RIC_TARGETS].to_numpy(dtype=np.float64)
+
+    seq_list: list[np.ndarray] = []
+    y_list: list[np.ndarray] = []
+
+    for (_, _), grp in df_work.groupby(["norad_id", "horizon_hours"], sort=False):
+        grp_sorted = grp.sort_values("epoch_dt")
+        idxs = grp_sorted.index.to_numpy()
+        for pos in range(len(idxs)):
+            start = max(0, pos - seq_len + 1)
+            win_idxs = idxs[start : pos + 1]
+            win = X_all[win_idxs]
+            if len(win) < seq_len:
+                pad = np.repeat(win[:1], seq_len - len(win), axis=0)
+                win = np.vstack([pad, win])
+            seq_list.append(win)
+            y_list.append(y_all[idxs[pos]])
+
+    return np.asarray(seq_list, dtype=np.float32), np.asarray(y_list, dtype=np.float64)
+
+
 def _train_lstm(
-    X_train_s: np.ndarray,
+    X_tr_seq: np.ndarray,
     y_train: np.ndarray,
-    X_val_s: np.ndarray,
+    X_va_seq: np.ndarray,
     y_val: np.ndarray,
-    epochs: int = 85,
+    epochs: int = 90,
 ) -> LSTMDriftNet:
     torch.manual_seed(42)
     y_scale = np.maximum(np.std(y_train, axis=0), 1.0)
     y_tr_norm = torch.tensor(y_train / y_scale, dtype=torch.float32)
     y_va_norm = torch.tensor(y_val / y_scale, dtype=torch.float32)
 
-    X_tr_seq = torch.tensor(_to_lstm_sequence(X_train_s), dtype=torch.float32)
-    X_va_seq = torch.tensor(_to_lstm_sequence(X_val_s), dtype=torch.float32)
+    X_tr_t = torch.tensor(X_tr_seq, dtype=torch.float32)
+    X_va_t = torch.tensor(X_va_seq, dtype=torch.float32)
 
-    model = LSTMDriftNet(input_dim=X_train_s.shape[1])
+    model = LSTMDriftNet(input_dim=X_tr_seq.shape[2])
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
     loss_fn = nn.HuberLoss(delta=1.5)
 
@@ -157,14 +187,14 @@ def _train_lstm(
     for _ in range(epochs):
         model.train()
         optimizer.zero_grad()
-        pred = model(X_tr_seq)
+        pred = model(X_tr_t)
         loss = loss_fn(pred, y_tr_norm)
         loss.backward()
         optimizer.step()
 
         model.eval()
         with torch.no_grad():
-            val_loss = float(loss_fn(model(X_va_seq), y_va_norm).item())
+            val_loss = float(loss_fn(model(X_va_t), y_va_norm).item())
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             best_state = {k: v.clone() for k, v in model.state_dict().items()}
@@ -244,6 +274,10 @@ def train_and_evaluate(dataset_path: Path = DATASET_PATH) -> dict[str, Any]:
 
     df = pd.read_csv(dataset_path)
     train_df, val_df, test_df = chronological_split(df)
+    sort_cols = ["norad_id", "horizon_hours", "epoch_utc"]
+    train_df = train_df.sort_values(sort_cols).reset_index(drop=True)
+    val_df = val_df.sort_values(sort_cols).reset_index(drop=True)
+    test_df = test_df.sort_values(sort_cols).reset_index(drop=True)
 
     X_train = train_df[FEATURE_COLUMNS].to_numpy(dtype=np.float64)
     X_val = val_df[FEATURE_COLUMNS].to_numpy(dtype=np.float64)
@@ -254,12 +288,10 @@ def train_and_evaluate(dataset_path: Path = DATASET_PATH) -> dict[str, Any]:
     y_test = test_df[RIC_TARGETS].to_numpy(dtype=np.float64)
 
     scaler = StandardScaler().fit(X_train)
-    X_train_s = scaler.transform(X_train)
-    X_val_s = scaler.transform(X_val)
-    X_test_s = scaler.transform(X_test)
 
     # 1. XGBoost RIC Models
     xgb_models: dict[str, XGBRegressor] = {}
+    xgb_pred_val = np.zeros_like(y_val)
     xgb_pred_test = np.zeros_like(y_test)
     for idx, target in enumerate(RIC_TARGETS):
         model = XGBRegressor(
@@ -273,9 +305,10 @@ def train_and_evaluate(dataset_path: Path = DATASET_PATH) -> dict[str, Any]:
         )
         model.fit(X_train, y_train[:, idx], eval_set=[(X_val, y_val[:, idx])], verbose=False)
         xgb_models[target] = model
+        xgb_pred_val[:, idx] = model.predict(X_val)
         xgb_pred_test[:, idx] = model.predict(X_test)
 
-    # XGBoost Quantile models for 3D magnitude uncertainty bounds
+    # XGBoost Quantile models + Conformalized Quantile Calibration on validation split
     y_mag_train = train_df["drift_magnitude_m"].to_numpy(dtype=np.float64)
     y_mag_val = val_df["drift_magnitude_m"].to_numpy(dtype=np.float64)
     quantile_models: dict[str, XGBRegressor] = {}
@@ -291,16 +324,31 @@ def train_and_evaluate(dataset_path: Path = DATASET_PATH) -> dict[str, Any]:
         q_mod.fit(X_train, y_mag_train, eval_set=[(X_val, y_mag_val)], verbose=False)
         quantile_models[q_label] = q_mod
 
-    # 2. PyTorch LSTM Baseline
-    lstm_model = _train_lstm(X_train_s, y_train, X_val_s, y_val)
+    val_res_mag = np.linalg.norm(y_val - xgb_pred_val, axis=1)
+    val_half_spread = np.maximum(18.0, np.abs(quantile_models["q90"].predict(X_val) - quantile_models["q10"].predict(X_val)) * 0.42)
+    n_val = len(val_res_mag)
+    conf_level = min(0.99, 0.95 * (1.0 + 1.0 / max(n_val, 1)))
+    conformal_delta_m = float(np.quantile(val_res_mag - val_half_spread, conf_level))
+
+    test_res_mag = np.linalg.norm(y_test - xgb_pred_test, axis=1)
+    test_half_spread = np.maximum(18.0, np.abs(quantile_models["q90"].predict(X_test) - quantile_models["q10"].predict(X_test)) * 0.42)
+    test_conformal_radius = np.maximum(18.0, test_half_spread + conformal_delta_m)
+    empirical_coverage_95_pct = round(float(np.mean(test_res_mag <= test_conformal_radius) * 100.0), 2)
+
+    # 2. PyTorch LSTM Baseline (true 6-epoch chronological sliding windows)
+    X_tr_seq, y_tr_seq = build_chronological_sequences(train_df, scaler, seq_len=6)
+    X_va_seq, y_va_seq = build_chronological_sequences(val_df, scaler, seq_len=6)
+    X_te_seq, y_te_seq = build_chronological_sequences(test_df, scaler, seq_len=6)
+
+    lstm_model = _train_lstm(X_tr_seq, y_tr_seq, X_va_seq, y_va_seq)
     with torch.no_grad():
-        lstm_norm = lstm_model(torch.tensor(_to_lstm_sequence(X_test_s), dtype=torch.float32))
+        lstm_norm = lstm_model(torch.tensor(X_te_seq, dtype=torch.float32))
         lstm_pred_test = (lstm_norm * lstm_model.y_scale_buf).numpy()
 
     # Metrics
     raw_overall = _compute_axis_metrics(y_test, None)
     xgb_overall = _compute_axis_metrics(y_test, xgb_pred_test)
-    lstm_overall = _compute_axis_metrics(y_test, lstm_pred_test)
+    lstm_overall = _compute_axis_metrics(y_te_seq, lstm_pred_test)
 
     xgb_overall["rmse_reduction_pct"] = round(
         (raw_overall["total_rmse_m"] - xgb_overall["total_rmse_m"]) / raw_overall["total_rmse_m"] * 100.0, 2
@@ -344,6 +392,12 @@ def train_and_evaluate(dataset_path: Path = DATASET_PATH) -> dict[str, Any]:
         "train_samples": int(len(train_df)),
         "val_samples": int(len(val_df)),
         "test_samples": int(len(test_df)),
+        "lstm_seq_len": 6,
+        "conformal_calibration": {
+            "target_coverage_pct": 95.0,
+            "conformal_delta_m": round(conformal_delta_m, 2),
+            "empirical_coverage_95_pct": empirical_coverage_95_pct,
+        },
         "models": {
             "raw_sgp4": raw_overall,
             "xgboost": xgb_overall,
@@ -355,11 +409,16 @@ def train_and_evaluate(dataset_path: Path = DATASET_PATH) -> dict[str, Any]:
 
     ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
     joblib.dump(
-        {"feature_columns": FEATURE_COLUMNS, "ric_models": xgb_models, "quantile_models": quantile_models},
+        {
+            "feature_columns": FEATURE_COLUMNS,
+            "ric_models": xgb_models,
+            "quantile_models": quantile_models,
+            "conformal_delta_m": conformal_delta_m,
+        },
         XGB_BUNDLE_PATH,
     )
     joblib.dump(scaler, SCALER_PATH)
-    torch.save({"state_dict": lstm_model.state_dict(), "input_dim": X_train_s.shape[1]}, LSTM_MODEL_PATH)
+    torch.save({"state_dict": lstm_model.state_dict(), "input_dim": X_train.shape[1]}, LSTM_MODEL_PATH)
     SUMMARY_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 

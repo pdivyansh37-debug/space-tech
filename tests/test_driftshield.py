@@ -34,6 +34,7 @@ def test_collect_and_train_models() -> None:
     assert m["pytorch_lstm"]["total_rmse_m"] < m["raw_sgp4"]["total_rmse_m"]
     assert m["xgboost"]["corridor_shrinkage_pct"] > 0
     assert summary["conjunction_analysis"]["cov_volume_reduction_pct"] > 0
+    assert summary["conformal_calibration"]["empirical_coverage_95_pct"] >= 80.0
 
 
 def test_blackout_sim_360m() -> None:
