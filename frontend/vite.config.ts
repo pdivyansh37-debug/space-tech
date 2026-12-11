@@ -29,6 +29,12 @@ function fixCesiumBaseOutDir(): Plugin {
 export default defineConfig({
   base: basePath,
   plugins: [react(), cesium(), fixCesiumBaseOutDir()],
+  worker: {
+    format: 'es',
+  },
+  build: {
+    target: 'esnext',
+  },
   server: {
     port: 5173,
   },

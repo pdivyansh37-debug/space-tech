@@ -2,6 +2,13 @@ import React, { useEffect, useRef, useState } from 'react'
 import { CorridorChart } from './components/CorridorChart'
 import { OrbitGlobe } from './components/OrbitGlobe'
 import type { BlackoutSimResponse, EvaluationSummary, PredictDriftResponse, SatelliteInfo } from './types'
+import {
+  computeUserConjunctionPc,
+  exportGoogleEarthKml,
+  fetchLiveCelesTrakTle,
+  fetchLiveNoaaWeather,
+  propagateTleClientSide,
+} from './utils/spaceLive'
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
 const PREFER_STATIC =
@@ -90,6 +97,17 @@ export default function App() {
   const [error, setError] = useState<string | null>(null)
   const snapshotRef = useRef<DemoSnapshot | null>(null)
 
+  // Real user inputs: Live CelesTrak NORAD lookup, Custom TLE paste, & Conjunction Pc calculator
+  const [customNoradInput, setCustomNoradInput] = useState<string>('44804')
+  const [showTlePaste, setShowTlePaste] = useState<boolean>(false)
+  const [tleInput1, setTleInput1] = useState<string>('')
+  const [tleInput2, setTleInput2] = useState<string>('')
+  const [customTleSpec, setCustomTleSpec] = useState<{ name: string; noradId: number; tle1: string; tle2: string; source: string } | null>(null)
+  const [liveWeather, setLiveWeather] = useState<{ f107: number; kp: number; source: string }>({ f107: 152.0, kp: 2.33, source: 'fallback_nominal' })
+  const [fetchingLive, setFetchingLive] = useState<boolean>(false)
+  const [missDistanceM, setMissDistanceM] = useState<number>(480)
+  const [hardBodyRadiusM, setHardBodyRadiusM] = useState<number>(20)
+
   const loadSnapshot = async (): Promise<DemoSnapshot> => {
     if (snapshotRef.current) return snapshotRef.current
     const resp = await fetch(`${import.meta.env.BASE_URL}demo-snapshot.json`)
@@ -114,6 +132,7 @@ export default function App() {
 
     if (PREFER_STATIC) {
       void fallbackToSnapshot()
+      void fetchLiveNoaaWeather().then(setLiveWeather)
       return
     }
 
@@ -133,6 +152,26 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (customTleSpec && driftData?.evaluation_summary) {
+      try {
+        const res = propagateTleClientSide(
+          customTleSpec.name,
+          customTleSpec.noradId,
+          customTleSpec.tle1,
+          customTleSpec.tle2,
+          horizonHours,
+          liveWeather.f107,
+          liveWeather.kp,
+          customTleSpec.source,
+          driftData.evaluation_summary,
+        )
+        setDriftData(res)
+        setError(null)
+      } catch (err) {
+        setError((err as Error).message)
+      }
+      return
+    }
     if (!selectedNorad) return
     if (staticMode && snapshotRef.current) {
       const base = snapshotRef.current.predictions[String(selectedNorad)]
@@ -160,7 +199,43 @@ export default function App() {
           setDriftData(interpolatePrediction(base, horizonHours))
         }
       })
-  }, [selectedNorad, horizonHours, staticMode])
+  }, [selectedNorad, horizonHours, staticMode, customTleSpec, liveWeather])
+
+  const handleFetchCelesTrak = async () => {
+    const id = Number(customNoradInput.trim())
+    if (!Number.isFinite(id) || id <= 0) {
+      setError('Enter a valid NORAD catalog ID (e.g., 25544, 44804, 48274).')
+      return
+    }
+    setFetchingLive(true)
+    setError(null)
+    try {
+      const [tle, sw] = await Promise.all([fetchLiveCelesTrakTle(id), fetchLiveNoaaWeather()])
+      setLiveWeather(sw)
+      setCustomTleSpec({ name: tle.name, noradId: id, tle1: tle.tle1, tle2: tle.tle2, source: 'celestrak_live_browser' })
+    } catch (err) {
+      setError(`Live CelesTrak fetch failed: ${(err as Error).message}. You can paste a 2-line TLE directly below.`)
+    } finally {
+      setFetchingLive(false)
+    }
+  }
+
+  const handlePropagateCustomTle = () => {
+    if (!tleInput1.trim().startsWith('1 ') || !tleInput2.trim().startsWith('2 ')) {
+      setError('Please paste valid Line 1 (starts with "1 ") and Line 2 (starts with "2 ") TLE strings.')
+      return
+    }
+    const parsedId = Number(tleInput1.trim().slice(2, 7)) || 99999
+    setCustomTleSpec({
+      name: `CUSTOM-${parsedId}`,
+      noradId: parsedId,
+      tle1: tleInput1.trim(),
+      tle2: tleInput2.trim(),
+      source: 'user_custom_tle',
+    })
+    setShowTlePaste(false)
+    setError(null)
+  }
 
   useEffect(() => {
     if (!blackoutActive || !selectedNorad) return
@@ -218,13 +293,76 @@ export default function App() {
 
       {error && <div className="error-banner">{error}</div>}
 
+      {/* Real User Input Bar: Live CelesTrak NORAD Lookup, Custom TLE, Google Earth KML */}
+      <section className="user-input-bar">
+        <div className="input-row">
+          <span className="control-label" style={{ minWidth: 165 }}>Live Space Input (CelesTrak)</span>
+          <input
+            type="text"
+            className="text-input"
+            value={customNoradInput}
+            onChange={(e) => setCustomNoradInput(e.target.value)}
+            placeholder="NORAD ID (e.g. 44804 Cartosat-3, 48274 Tiangong)"
+          />
+          <button className="action-btn primary" onClick={handleFetchCelesTrak} disabled={fetchingLive}>
+            {fetchingLive ? 'Fetching...' : 'Fetch Live NORAD'}
+          </button>
+          <button className="action-btn" onClick={() => setShowTlePaste((v) => !v)}>
+            {showTlePaste ? 'Close TLE Input' : 'Paste Custom TLE'}
+          </button>
+          <button
+            className="action-btn emerald-btn"
+            disabled={!driftData?.orbit_track?.length}
+            onClick={() =>
+              driftData &&
+              exportGoogleEarthKml(
+                satInfo?.name || 'Spacecraft',
+                driftData.orbit_track,
+                activeBaseCorridor,
+                activeMlCorridor,
+              )
+            }
+          >
+            Export Google Earth (.kml)
+          </button>
+        </div>
+
+        {showTlePaste && (
+          <div className="tle-paste-box">
+            <input
+              type="text"
+              className="text-input"
+              value={tleInput1}
+              onChange={(e) => setTleInput1(e.target.value)}
+              placeholder="1 25544U 98067A   ..."
+            />
+            <input
+              type="text"
+              className="text-input"
+              value={tleInput2}
+              onChange={(e) => setTleInput2(e.target.value)}
+              placeholder="2 25544  51.6416 ..."
+            />
+            <button className="action-btn primary" onClick={handlePropagateCustomTle}>
+              Propagate Custom TLE
+            </button>
+          </div>
+        )}
+      </section>
+
       <section className="controls-bar">
         <div className="control-group">
           <div className="control-label">
             <span>Tracked LEO Spacecraft</span>
             <span className="cyan">NORAD {selectedNorad}</span>
           </div>
-          <select value={selectedNorad} onChange={(e) => setSelectedNorad(Number(e.target.value))}>
+          <select
+            value={selectedNorad}
+            onChange={(e) => {
+              setCustomTleSpec(null)
+              setSelectedNorad(Number(e.target.value))
+            }}
+          >
             {satellites.map((s) => (
               <option key={s.norad_id} value={s.norad_id}>
                 {s.name} — {s.regime}
@@ -454,6 +592,57 @@ export default function App() {
               })}
             </div>
           )}
+
+          <div className="panel-header" style={{ marginTop: 8 }}>
+            <div className="panel-title">Interactive Conjunction Burn Decision (User Input)</div>
+            <span className="brand-sub">Threshold: Pc ≥ 1.0e-4</span>
+          </div>
+
+          <div className="conjunction-box">
+            <div className="conjunction-inputs">
+              <label>
+                Miss Distance (m)
+                <input
+                  type="number"
+                  className="text-input"
+                  min={20}
+                  max={10000}
+                  value={missDistanceM}
+                  onChange={(e) => setMissDistanceM(Math.max(20, Number(e.target.value)))}
+                />
+              </label>
+              <label>
+                Combined Radius (m)
+                <input
+                  type="number"
+                  className="text-input"
+                  min={2}
+                  max={200}
+                  value={hardBodyRadiusM}
+                  onChange={(e) => setHardBodyRadiusM(Math.max(2, Number(e.target.value)))}
+                />
+              </label>
+            </div>
+            {(() => {
+              const res = computeUserConjunctionPc(missDistanceM, hardBodyRadiusM, activeBaseCorridor, activeMlCorridor)
+              return (
+                <div className="conjunction-result">
+                  <div>
+                    Raw SGP4 Pc: <strong className="amber">{res.pcBase.toExponential(2)}</strong>{' '}
+                    <span className={res.baseAlert ? 'rose' : 'emerald'}>
+                      ({res.baseAlert ? 'ALERT: BURN' : 'SAFE'})
+                    </span>
+                  </div>
+                  <div>
+                    DriftShield ML Pc: <strong className="emerald">{res.pcMl.toExponential(2)}</strong>{' '}
+                    <span className={res.mlAlert ? 'rose' : 'emerald'}>
+                      ({res.mlAlert ? 'ALERT: BURN' : 'SAFE — NO BURN'})
+                    </span>
+                  </div>
+                </div>
+              )
+            })()}
+          </div>
 
           <div className="panel-header" style={{ marginTop: 8 }}>
             <div className="panel-title">RIC RMSE by Forecast Horizon</div>
