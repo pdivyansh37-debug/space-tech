@@ -218,15 +218,6 @@ export default function App() {
           <button className={`preset-btn ${activeTab === 'tle' ? 'active' : ''}`} onClick={() => setActiveTab('tle')}>
             Live CelesTrak / KML
           </button>
-          <a
-            href={`${import.meta.env.BASE_URL}formula.pdf`}
-            target="_blank"
-            rel="noreferrer"
-            className="action-btn emerald-btn"
-            style={{ textDecoration: 'none' }}
-          >
-            Download formula.pdf
-          </a>
         </div>
       </header>
 
