@@ -6,6 +6,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from api.main import app
+from core.cdm_engine import optimize_avoidance_maneuver, parse_ccsds_cdm
 from data.collect_tle_history import collect_all, eci_to_ric, propagate_orbit_geodetic
 from models.blackout_sim import simulate_blackout
 from models.train_models import train_and_evaluate
@@ -82,3 +83,30 @@ def test_api_endpoints() -> None:
     r_blk = client.post("/blackout-sim", json={"norad_id": norad_id, "duration_minutes": 180})
     assert r_blk.status_code == 200
     assert r_blk.json()["summary"]["final_ml_drift_m"] < r_blk.json()["summary"]["final_naive_drift_m"]
+
+    r_samples = client.get("/cdm-samples")
+    assert r_samples.status_code == 200
+    samples = r_samples.json()["samples"]
+    assert len(samples) >= 3
+
+    iss_sample = next(s for s in samples if "iss_debris" in s["filename"])
+    r_plan = client.post(
+        "/plan-maneuver",
+        json={"cdm_text": iss_sample["content"], "hard_body_radius_m": 20.0, "pc_target": 1e-4},
+    )
+    assert r_plan.status_code == 200
+    plan = r_plan.json()
+    assert plan["baseline"]["pc"] > 1e-4
+    assert plan["recommended_burn"]["post_burn_pc"] <= 1e-4
+    assert plan["recommended_burn"]["propellant_savings_vs_1h_pct"] > 0
+
+
+def test_cdm_parser_and_foster_pc() -> None:
+    from pathlib import Path
+
+    cdm_text = Path("data/cdm_samples/iss_debris_high_risk.cdm").read_text(encoding="utf-8")
+    ev = parse_ccsds_cdm(cdm_text)
+    assert ev.object1.name == "ISS (ZARYA)"
+    res = optimize_avoidance_maneuver(ev, hard_body_radius_m=20.0, pc_target=1e-4)
+    assert res["maneuver_required"] is True
+    assert res["recommended_burn"]["required_dv_m_s"] > 0

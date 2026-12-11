@@ -24,6 +24,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.cdm_engine import optimize_avoidance_maneuver, parse_ccsds_cdm
 from data.collect_tle_history import (
     CATALOG_PATH,
     HORIZONS_HOURS,
@@ -67,6 +68,14 @@ class PredictDriftRequest(BaseModel):
 class BlackoutSimRequest(BaseModel):
     norad_id: int = Field(..., description="NORAD catalog ID")
     duration_minutes: int = Field(60, ge=5, le=720, description="GNSS outage duration in minutes (5-720)")
+
+
+class PlanManeuverRequest(BaseModel):
+    cdm_text: str = Field(..., description="Raw CCSDS 508.0-B-1 CDM KVN content")
+    hard_body_radius_m: float = Field(20.0, ge=1.0, le=500.0)
+    pc_target: float = Field(1e-4, gt=1e-9, lt=1.0)
+    spacecraft_mass_kg: float = Field(450.0, ge=1.0, le=500000.0)
+    isp_s: float = Field(220.0, ge=10.0, le=5000.0)
 
 
 class OrbitPoint(BaseModel):
@@ -237,3 +246,28 @@ def get_blackout_sim(
     catalog, _, _ = _ensure_artifacts()
     sat = _find_satellite(catalog, norad_id)
     return simulate_blackout(sat, duration_minutes=duration_minutes)
+
+
+@app.get("/cdm-samples")
+def get_cdm_samples() -> dict[str, Any]:
+    sample_dir = ROOT_DIR / "data" / "cdm_samples"
+    samples = []
+    if sample_dir.exists():
+        for path in sorted(sample_dir.glob("*.cdm")):
+            samples.append({"filename": path.name, "content": path.read_text(encoding="utf-8")})
+    return {"samples": samples}
+
+
+@app.post("/plan-maneuver")
+def post_plan_maneuver(payload: PlanManeuverRequest) -> dict[str, Any]:
+    try:
+        event = parse_ccsds_cdm(payload.cdm_text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return optimize_avoidance_maneuver(
+        event,
+        hard_body_radius_m=payload.hard_body_radius_m,
+        pc_target=payload.pc_target,
+        spacecraft_mass_kg=payload.spacecraft_mass_kg,
+        isp_s=payload.isp_s,
+    )
