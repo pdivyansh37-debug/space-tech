@@ -236,6 +236,7 @@ export default function App() {
               <span className="telemetry-chip">ALT {satInfo.alt_km} km</span>
               <span className="telemetry-chip">INC {satInfo.inc_deg}°</span>
               <span className="telemetry-chip">B* {Number(satInfo.bstar).toExponential(2)}</span>
+              <span className="telemetry-chip">F10.7 {satInfo.f107_flux ?? 152} | Kp {satInfo.kp_index ?? 2.3}</span>
               <span className="telemetry-chip">{satInfo.tle_source}</span>
             </div>
           )}
@@ -336,7 +337,7 @@ export default function App() {
         </div>
 
         <div className="kpi-card">
-          <div className="kpi-title">Corridor Shrinkage</div>
+          <div className="kpi-title">Corridor &amp; Pc Shrinkage</div>
           <div className="kpi-value cyan">
             {blackoutActive && blackoutData
               ? `${blackoutData.summary.corridor_shrinkage_pct.toFixed(1)}%`
@@ -345,7 +346,9 @@ export default function App() {
               : '—'}
           </div>
           <div className="kpi-sub">
-            XGB Test RMSE: -{models?.xgboost.rmse_reduction_pct ?? '—'}% | LSTM: -{models?.pytorch_lstm.rmse_reduction_pct ?? '—'}%
+            {driftData?.evaluation_summary?.conjunction_analysis
+              ? `3×3 Cov Vol: -${driftData.evaluation_summary.conjunction_analysis.cov_volume_reduction_pct}% | Pc Δ: -${driftData.evaluation_summary.conjunction_analysis.pc_false_alarm_reduction_pct}%`
+              : `XGB Test RMSE: -${models?.xgboost.rmse_reduction_pct ?? '—'}%`}
           </div>
         </div>
       </section>

@@ -143,6 +143,46 @@ def fetch_celestrak_tle(norad_id: int, timeout_s: float = 5.0) -> tuple[str, str
     return None
 
 
+def fetch_noaa_space_weather(timeout_s: float = 4.0) -> dict[str, Any]:
+    """
+    Fetch latest F10.7 cm solar radio flux and planetary Kp geomagnetic index
+    from NOAA SWPC, falling back to nominal solar-moderate defaults offline.
+    """
+    f107_flux = 152.0
+    kp_index = 2.33
+    source = "fallback_nominal"
+
+    try:
+        r_flux = requests.get("https://services.swpc.noaa.gov/json/f107_cm_flux.json", timeout=timeout_s)
+        if r_flux.status_code == 200:
+            data = r_flux.json()
+            if isinstance(data, list) and data:
+                val = data[-1].get("flux")
+                if val is not None:
+                    f107_flux = float(val)
+                    source = "noaa_swpc_live"
+    except (requests.RequestException, ValueError, TypeError):
+        pass
+
+    try:
+        r_kp = requests.get("https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json", timeout=timeout_s)
+        if r_kp.status_code == 200:
+            rows = r_kp.json()
+            if isinstance(rows, list) and len(rows) > 1:
+                val = rows[-1][1]
+                if val is not None:
+                    kp_index = float(val)
+                    source = "noaa_swpc_live"
+    except (requests.RequestException, ValueError, TypeError, IndexError):
+        pass
+
+    return {
+        "f107_flux": round(f107_flux, 2),
+        "kp_index": round(kp_index, 2),
+        "source": source,
+    }
+
+
 def fetch_spacetrack_history(
     norad_id: int,
     days_back: int = 21,
@@ -472,6 +512,8 @@ def simulate_tle_history_and_drift(
                     "target_utc": target_dt.isoformat(),
                     "horizon_hours": horizon_h,
                     **feats,
+                    "f107_flux": round(150.0 + 32.0 * eff_flux, 2),
+                    "kp_index": round(float(np.clip(2.3 + 1.4 * eff_flux, 0.0, 9.0)), 2),
                     "recent_drift_6h_m": round(recent_6h, 2),
                     "recent_drift_12h_m": round(recent_12h, 2),
                     "recent_drift_24h_m": round(recent_24h, 2),
@@ -489,6 +531,7 @@ def simulate_tle_history_and_drift(
 
 def collect_all(use_live: bool = True, num_epochs: int = 44) -> tuple[pd.DataFrame, dict[str, Any]]:
     ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+    space_weather = fetch_noaa_space_weather() if use_live else {"f107_flux": 152.0, "kp_index": 2.33, "source": "fallback_nominal"}
     all_rows: list[dict[str, Any]] = []
     catalog_entries: list[dict[str, Any]] = []
     live_count = 0
@@ -537,15 +580,22 @@ def collect_all(use_live: bool = True, num_epochs: int = 44) -> tuple[pd.DataFra
                 "tle_line2": tle2,
                 "epoch_utc": tle_epoch_to_datetime(sat).isoformat(),
                 **feats,
+                "f107_flux": space_weather["f107_flux"],
+                "kp_index": space_weather["kp_index"],
                 "recent_drift_24h_m": round(float(np.mean(recent_24h)) if recent_24h else 250.0, 2),
             }
         )
 
     df = pd.DataFrame(all_rows)
+    if "f107_flux" not in df.columns:
+        df["f107_flux"] = space_weather["f107_flux"]
+    if "kp_index" not in df.columns:
+        df["kp_index"] = space_weather["kp_index"]
     df.to_csv(DATASET_PATH, index=False)
 
     catalog = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "space_weather": space_weather,
         "live_tle_count": live_count,
         "fallback_tle_count": fallback_count,
         "real_pair_rows": real_pair_rows,

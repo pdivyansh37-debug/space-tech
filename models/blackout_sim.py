@@ -40,6 +40,8 @@ def simulate_blackout(
         "mean_motion": float(satellite.get("mean_motion", satellite.get("mean_motion_rev_day", 15.4))),
         "bstar": float(satellite.get("bstar", 0.0001)),
         "horizon_hours": horizon_h,
+        "f107_flux": float(satellite.get("f107_flux", 152.0)),
+        "kp_index": float(satellite.get("kp_index", 2.33)),
         "recent_drift_6h_m": recent_24h * 0.28,
         "recent_drift_12h_m": recent_24h * 0.52,
         "recent_drift_24h_m": recent_24h,

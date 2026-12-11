@@ -11,6 +11,8 @@ export interface SatelliteInfo {
   bstar: number
   mean_motion?: number
   recent_drift_24h_m?: number
+  f107_flux?: number
+  kp_index?: number
 }
 
 export interface OrbitPoint {
@@ -58,6 +60,17 @@ export interface HorizonBenchmark {
   corridor_shrinkage_pct: number
 }
 
+export interface ConjunctionAnalysis {
+  miss_distance_m: number
+  hard_body_radius_m: number
+  ric_sigma_base_m: number[]
+  ric_sigma_ml_m: number[]
+  cov_volume_reduction_pct: number
+  pc_baseline: number
+  pc_ml: number
+  pc_false_alarm_reduction_pct: number
+}
+
 export interface EvaluationSummary {
   train_samples: number
   val_samples: number
@@ -67,6 +80,7 @@ export interface EvaluationSummary {
     xgboost: ModelMetrics
     pytorch_lstm: ModelMetrics
   }
+  conjunction_analysis?: ConjunctionAnalysis
   by_horizon: HorizonBenchmark[]
 }
 

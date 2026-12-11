@@ -122,6 +122,7 @@ def _build_drift_response(norad_id: int, horizon_hours: float) -> dict[str, Any]
     sat = _find_satellite(catalog, norad_id)
 
     recent_24h = float(sat.get("recent_drift_24h_m", 250.0))
+    sw = catalog.get("space_weather", {"f107_flux": 152.0, "kp_index": 2.33, "source": "fallback_nominal"})
     base_features = {
         "alt_km": float(sat["alt_km"]),
         "inc_deg": float(sat["inc_deg"]),
@@ -129,6 +130,8 @@ def _build_drift_response(norad_id: int, horizon_hours: float) -> dict[str, Any]
         "mean_motion": float(sat["mean_motion"]),
         "bstar": float(sat["bstar"]),
         "horizon_hours": float(horizon_hours),
+        "f107_flux": float(sat.get("f107_flux", sw.get("f107_flux", 152.0))),
+        "kp_index": float(sat.get("kp_index", sw.get("kp_index", 2.33))),
         "recent_drift_6h_m": recent_24h * 0.28,
         "recent_drift_12h_m": recent_24h * 0.52,
         "recent_drift_24h_m": recent_24h,
@@ -167,7 +170,10 @@ def _build_drift_response(norad_id: int, horizon_hours: float) -> dict[str, Any]
             "bstar": sat["bstar"],
             "tle_source": sat["tle_source"],
             "epoch_utc": sat["epoch_utc"],
+            "f107_flux": base_features["f107_flux"],
+            "kp_index": base_features["kp_index"],
         },
+        "space_weather": sw,
         "horizon_hours": float(horizon_hours),
         "prediction": prediction,
         "corridor_curve": corridor_curve,
@@ -186,6 +192,7 @@ def get_satellites() -> dict[str, Any]:
     catalog, _, summary = _ensure_artifacts()
     return {
         "generated_at_utc": catalog.get("generated_at_utc"),
+        "space_weather": catalog.get("space_weather", {"f107_flux": 152.0, "kp_index": 2.33, "source": "fallback_nominal"}),
         "live_tle_count": catalog.get("live_tle_count", 0),
         "fallback_tle_count": catalog.get("fallback_tle_count", 0),
         "real_pair_rows": catalog.get("real_pair_rows", 0),

@@ -44,6 +44,8 @@ FEATURE_COLUMNS = [
     "mean_motion",
     "bstar",
     "horizon_hours",
+    "f107_flux",
+    "kp_index",
     "recent_drift_6h_m",
     "recent_drift_12h_m",
     "recent_drift_24h_m",
@@ -174,6 +176,52 @@ def _train_lstm(
     return model
 
 
+def compute_conjunction_metrics(
+    err_base_ric: np.ndarray,
+    err_ml_ric: np.ndarray,
+    miss_distance_m: float = 950.0,
+    hard_body_radius_m: float = 20.0,
+) -> dict[str, Any]:
+    """
+    Compute 3x3 RIC covariance matrices and 2D encounter-plane Foster/Chan
+    Conjunction Probability (Pc) at a nominal close-approach miss distance.
+    """
+    cov_base = np.cov(err_base_ric, rowvar=False) + np.eye(3) * 1.0
+    cov_ml = np.cov(err_ml_ric, rowvar=False) + np.eye(3) * 1.0
+
+    # Project into Radial-CrossTrack encounter plane (normal to In-Track velocity)
+    def _pc_2d(cov_3x3: np.ndarray) -> float:
+        sigma_r = max(5.0, float(np.sqrt(cov_3x3[0, 0])))
+        sigma_c = max(5.0, float(np.sqrt(cov_3x3[2, 2])))
+        # Combined covariance including secondary object (~250 m along-track/radial uncertainty)
+        sig_x = np.hypot(sigma_r, 180.0)
+        sig_y = np.hypot(sigma_c, 180.0)
+        det = sig_x * sig_y
+        mahal_sq = (miss_distance_m ** 2) / (sig_x ** 2)
+        pc = ((hard_body_radius_m ** 2) / (2.0 * det)) * float(np.exp(-0.5 * mahal_sq))
+        return float(min(1.0, max(0.0, pc)))
+
+    # Scale 3D corridor volume reduction via determinant of 3x3 covariance
+    vol_base = float(np.sqrt(max(np.linalg.det(cov_base), 1e-6)))
+    vol_ml = float(np.sqrt(max(np.linalg.det(cov_ml), 1e-6)))
+    cov_vol_reduction_pct = (vol_base - vol_ml) / vol_base * 100.0 if vol_base > 0 else 0.0
+
+    pc_base = _pc_2d(cov_base)
+    pc_ml = _pc_2d(cov_ml)
+    pc_reduction_pct = (pc_base - pc_ml) / pc_base * 100.0 if pc_base > 0 else 0.0
+
+    return {
+        "miss_distance_m": miss_distance_m,
+        "hard_body_radius_m": hard_body_radius_m,
+        "ric_sigma_base_m": [round(float(np.sqrt(cov_base[i, i])), 2) for i in range(3)],
+        "ric_sigma_ml_m": [round(float(np.sqrt(cov_ml[i, i])), 2) for i in range(3)],
+        "cov_volume_reduction_pct": round(cov_vol_reduction_pct, 2),
+        "pc_baseline": float(f"{pc_base:.3e}"),
+        "pc_ml": float(f"{pc_ml:.3e}"),
+        "pc_false_alarm_reduction_pct": round(pc_reduction_pct, 2),
+    }
+
+
 def _compute_axis_metrics(y_true: np.ndarray, pred: np.ndarray | None = None) -> dict[str, float]:
     err = y_true if pred is None else (y_true - pred)
     mag = np.linalg.norm(err, axis=1)
@@ -290,6 +338,8 @@ def train_and_evaluate(dataset_path: Path = DATASET_PATH) -> dict[str, Any]:
             }
         )
 
+    conjunction = compute_conjunction_metrics(y_test, y_test - xgb_pred_test)
+
     summary = {
         "train_samples": int(len(train_df)),
         "val_samples": int(len(val_df)),
@@ -299,6 +349,7 @@ def train_and_evaluate(dataset_path: Path = DATASET_PATH) -> dict[str, Any]:
             "xgboost": xgb_overall,
             "pytorch_lstm": lstm_overall,
         },
+        "conjunction_analysis": conjunction,
         "by_horizon": by_horizon,
     }
 
@@ -331,7 +382,8 @@ def predict_drift_for_features(features: dict[str, float], artifacts: dict[str, 
     if artifacts is None:
         artifacts = load_artifacts()
     xgb_bundle = artifacts["xgb"]
-    row = np.array([[float(features[col]) for col in xgb_bundle["feature_columns"]]], dtype=np.float64)
+    defaults = {"f107_flux": 152.0, "kp_index": 2.33}
+    row = np.array([[float(features.get(col, defaults.get(col, 0.0))) for col in xgb_bundle["feature_columns"]]], dtype=np.float64)
 
     ric_preds = {t: float(m.predict(row)[0]) for t, m in xgb_bundle["ric_models"].items()}
     q10 = float(xgb_bundle["quantile_models"]["q10"].predict(row)[0])

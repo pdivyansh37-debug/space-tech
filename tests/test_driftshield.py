@@ -24,6 +24,8 @@ def test_collect_and_train_models() -> None:
     assert len(df) > 0
     assert "source_type" in df.columns
     assert "maneuver_flag" in df.columns
+    assert "f107_flux" in df.columns
+    assert "kp_index" in df.columns
     assert len(catalog["satellites"]) == 7
 
     summary = train_and_evaluate()
@@ -31,6 +33,7 @@ def test_collect_and_train_models() -> None:
     assert m["xgboost"]["total_rmse_m"] < m["raw_sgp4"]["total_rmse_m"]
     assert m["pytorch_lstm"]["total_rmse_m"] < m["raw_sgp4"]["total_rmse_m"]
     assert m["xgboost"]["corridor_shrinkage_pct"] > 0
+    assert summary["conjunction_analysis"]["cov_volume_reduction_pct"] > 0
 
 
 def test_blackout_sim_360m() -> None:
